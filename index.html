@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>医美形态模拟器</title>
+  <!-- 引入依赖库 -->
+  <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/delaunator@5"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif; background: #1a1a1a; color: #fff; overflow-x: hidden; }
+    .container { max-width: 1200px; margin: 0 auto; padding: 20px; }
+    h1 { text-align: center; font-size: 24px; margin-bottom: 10px; color: #e0b0ff; }
+    .upload-section { text-align: center; margin-bottom: 20px; }
+    #uploadBtn { padding: 12px 30px; background: #e0b0ff; border: none; border-radius: 25px; font-size: 16px; cursor: pointer; color: #1a1a1a; font-weight: bold; }
+    #fileInput { display: none; }
+    .main-panel { display: flex; flex-wrap: wrap; gap: 20px; }
+    .image-area { flex: 1; min-width: 300px; display: flex; flex-direction: column; align-items: center; }
+    .canvas-container { position: relative; width: 100%; max-width: 500px; border: 2px solid #444; border-radius: 12px; overflow: hidden; }
+    canvas { display: block; width: 100%; height: auto; }
+    .slider-panel { flex: 1; min-width: 280px; background: #2a2a2a; border-radius: 12px; padding: 20px; }
+    .slider-group { margin-bottom: 20px; }
+    .slider-group label { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 6px; }
+    input[type=range] { width: 100%; accent-color: #e0b0ff; }
+    .preset-btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 15px 0; }
+    .preset-btns button { flex: 1; min-width: 80px; padding: 8px 12px; border: 1px solid #e0b0ff; background: transparent; color: #e0b0ff; border-radius: 20px; cursor: pointer; font-size: 13px; }
+    .preset-btns button:hover { background: #e0b0ff30; }
+    .action-btns { display: flex; gap: 10px; margin-top: 20px; }
+    .action-btns button { flex: 1; padding: 10px; background: #e0b0ff; border: none; border-radius: 25px; color: #1a1a1a; font-weight: bold; cursor: pointer; }
+    .compare-mode { display: flex; gap: 10px; justify-content: center; margin: 10px 0; }
+    .compare-mode button { padding: 6px 15px; border-radius: 15px; border: 1px solid #777; background: transparent; color: #aaa; cursor: pointer; font-size: 13px; }
+    .compare-mode button.active { border-color: #e0b0ff; color: #e0b0ff; background: #e0b0ff20; }
+    #statusMsg { margin-top: 10px; font-size: 13px; color: #aaa; text-align: center; }
+    @media (max-width: 768px) { .main-panel { flex-direction: column; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>医美形态即时预览</h1>
+    <div class="upload-section">
+      <button id="uploadBtn">📷 上传顾客正面照</button>
+      <input type="file" id="fileInput" accept="image/*">
+    </div>
+    <div id="statusMsg"></div>
+    <div class="compare-mode" id="compareMode" style="display:none;">
+      <span style="color:#aaa; line-height:30px;">对比模式：</span>
+      <button data-mode="side">左右分屏</button>
+      <button data-mode="overlay" class="active">原图/效果切换</button>
+    </div>
+    <div class="main-panel">
+      <div class="image-area">
+        <div class="canvas-container" id="canvasContainer">
+          <canvas id="faceCanvas"></canvas>
+        </div>
+      </div>
+      <div class="slider-panel" id="sliderPanel" style="display:none;">
+        <h3 style="margin-bottom:15px;">调整面部形态</h3>
+        <div class="preset-btns">
+          <button data-preset="natural_nose">自然鼻综合</button>
+          <button data-preset="double_eyelid">韩式双眼皮</button>
+          <button data-preset="v_face">V脸塑形</button>
+          <button data-preset="reset">恢复原图</button>
+        </div>
+        <div id="slidersContainer"></div>
+        <div class="action-btns">
+          <button id="exportBtn">📥 导出对比图</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ==================== 全局变量 ====================
+    let originalImage = null;          // 原始图片对象
+    let originalLandmarks = null;      // 原始68个关键点 [{x,y}]
+    let currentParams = {};            // 当前的各滑块值 { paramKey: value }
+    let compareMode = 'overlay';       // 'side' 或 'overlay'
+    let showOriginal = false;         // 在overlay模式下是否显示原图（长按或切换）
+
+    // 定义可调节的参数及其影响的关键点
+    const paramDefs = {
+      noseHeight: {
+        label: '鼻梁高度', min: -10, max: 15, step: 0.5, default: 0,
+        affects: [
+          { indices: [27,28,29,30], axis: 'y', direction: -1 } // 向上移动y减小
+        ]
+      },
+      noseTip: {
+        label: '鼻尖翘度', min: -8, max: 12, step: 0.5, default: 0,
+        affects: [
+          { indices: [30], axis: 'y', direction: -1 },
+          { indices: [30], axis: 'x', direction: 0.3 } // 略向前
+        ]
+      },
+      noseWing: {
+        label: '鼻翼缩窄', min: -5, max: 10, step: 0.5, default: 0,
+        affects: [
+          { indices: [31,35], axis: 'x', direction: 1 }, // 左鼻翼向左，右鼻翼向右？实际上缩窄是向内，这里用direction控制
+        ]
+      },
+      doubleEyelid: {
+        label: '双眼皮深度', min: 0, max: 12, step: 0.5, default: 0,
+        affects: [
+          { indices: [36,37,38,39,42,43,44,45], axis: 'y', direction: -1 } // 上眼睑上提
+        ]
+      },
+      canthus: {
+        label: '内眼角开大', min: 0, max: 8, step: 0.5, default: 0,
+        affects: [
+          { indices: [39,42], axis: 'x', direction: -1 }, // 左眼内眼角向左，右眼内眼角向右？需结合具体坐标
+        ]
+      },
+      eyeBag: {
+        label: '眼袋减轻', min: 0, max: 10, step: 0.5, default: 0,
+        affects: [
+          { indices: [40,41,46,47], axis: 'y', direction: 1 } // 下眼睑上提
+        ]
+      },
+      slimFace: {
+        label: '瘦脸', min: -5, max: 15, step: 0.5, default: 0,
+        affects: [
+          { indices: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], axis: 'x', direction: -1, relative: true }
+        ]
+      },
+      chin: {
+        label: '下巴翘度', min: -5, max: 8, step: 0.5, default: 0,
+        affects: [
+          { indices: [6,7,8,9,10], axis: 'y', direction: -1 }
+        ]
+      },
+      lipThick: {
+        label: '丰唇', min: 0, max: 8, step: 0.5, default: 0,
+        affects: [
+          { indices: [48,49,50,51,52,53,54,55,56,57,58,59], axis: 'y', direction: -1 }
+        ]
+      }
+    };
+
+    // 存储滑块元素引用
+    let sliderElements = {};
+
+    // ==================== 初始化 ====================
+    async function init() {
+      showStatus('正在加载人脸检测模型...');
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri('https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/weights'),
+        faceapi.nets.faceLandmark68Net.loadFromUri('https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/weights')
+      ]);
+      showStatus('模型加载完成，请上传照片');
+      // 重置参数
+      Object.keys(paramDefs).forEach(key => { currentParams[key] = paramDefs[key].default; });
+      buildSliders();
+      bindEvents();
+    }
+
+    function showStatus(msg) {
+      document.getElementById('statusMsg').innerText = msg;
+    }
+
+    // 创建滑块UI
+    function buildSliders() {
+      const container = document.getElementById('slidersContainer');
+      container.innerHTML = '';
+      Object.entries(paramDefs).forEach(([key, def]) => {
+        const div = document.createElement('div');
+        div.className = 'slider-group';
+        div.innerHTML = `
+          <label>${def.label}：<span id="${key}_value">${def.default}</span></label>
+          <input type="range" id="${key}_slider" min="${def.min}" max="${def.max}" step="${def.step}" value="${def.default}">
+        `;
+        container.appendChild(div);
+        const slider = div.querySelector('input');
+        const valueSpan = div.querySelector('span');
+        slider.addEventListener('input', () => {
+          const val = parseFloat(slider.value);
+          valueSpan.innerText = val.toFixed(1);
+          currentParams[key] = val;
+          redraw();
+        });
+        sliderElements[key] = { slider, valueSpan };
+      });
+    }
+
+    // ==================== 图像上传与检测 ====================
+    function bindEvents() {
+      document.getElementById('uploadBtn').addEventListener('click', () => {
+        document.getElementById('fileInput').click();
+      });
+      document.getElementById('fileInput').addEventListener('change', handleFileUpload);
+
+      // 预设按钮
+      document.querySelectorAll('[data-preset]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          applyPreset(btn.dataset.preset);
+        });
+      });
+
+      // 对比模式
+      document.querySelectorAll('.compare-mode button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.compare-mode button').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          compareMode = btn.dataset.mode;
+          redraw();
+        });
+      });
+
+      // 导出按钮
+      document.getElementById('exportBtn').addEventListener('click', exportImage);
+
+      // 为方便演示，overlay模式下可以通过触摸/长按查看原图（移动端）
+      const canvas = document.getElementById('faceCanvas');
+      canvas.addEventListener('mousedown', () => { showOriginal = true; redraw(); });
+      canvas.addEventListener('mouseup', () => { showOriginal = false; redraw(); });
+      canvas.addEventListener('mouseleave', () => { showOriginal = false; redraw(); });
+      canvas.addEventListener('touchstart', (e) => { e.preventDefault(); showOriginal = true; redraw(); });
+      canvas.addEventListener('touchend', () => { showOriginal = false; redraw(); });
+    }
+
+    async function handleFileUpload(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      showStatus('正在检测人脸...');
+      const img = await createImageBitmap(file);
+      originalImage = img;
+      // 在canvas上绘制图片并检测
+      const canvas = document.getElementById('faceCanvas');
+      const ctx = canvas.getContext('2d');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      ctx.drawImage(img, 0, 0);
+      
+      // 用人脸检测
+      const detection = await faceapi.detectSingleFace(canvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320 }))
+        .withFaceLandmarks();
+      if (!detection) {
+        showStatus('未检测到人脸，请使用清晰正面照');
+        return;
+      }
+      originalLandmarks = detection.landmarks.positions.map(p => ({ x: p.x, y: p.y }));
+      showStatus('人脸检测成功，可拖动滑块调整形态');
+      document.getElementById('sliderPanel').style.display = 'block';
+      document.getElementById('compareMode').style.display = 'flex';
+      // 重置所有滑块到默认值
+      Object.keys(paramDefs).forEach(key => {
+        currentParams[key] = paramDefs[key].default;
+        const el = sliderElements[key];
+        if (el) {
+          el.slider.value = paramDefs[key].default;
+          el.valueSpan.innerText = paramDefs[key].default;
+        }
+      });
+      redraw();
+    }
+
+    // ==================== 变形核心算法 ====================
+    function computeTargetLandmarks() {
+      // 从原始点深拷贝
+      const target = originalLandmarks.map(p => ({ x: p.x, y: p.y }));
+      // 应用每个参数
+      Object.entries(paramDefs).forEach(([key, def]) => {
+        const value = currentParams[key] || 0;
+        if (value === 0) return;
+        def.affects.forEach(affect => {
+          const indices = affect.indices;
+          const axis = affect.axis;
+          const direction = affect.direction;
+          const relative = affect.relative || false;
+          indices.forEach(i => {
+            if (i < target.length) {
+              if (relative && axis === 'x') {
+                // 对于瘦脸等，向内移动（朝向中心x）
+                const centerX = target[30].x; // 鼻尖作为中心
+                const dx = target[i].x - centerX;
+                target[i].x += dx * value * direction * 0.01; // 比例移动
+              } else {
+                target[i][axis] += value * direction;
+              }
+            }
+          });
+        });
+      });
+      return target;
+    }
+
+    function redraw() {
+      if (!originalImage || !originalLandmarks) return;
+      const canvas = document.getElementById('faceCanvas');
+      const ctx = canvas.getContext('2d');
+      const w = canvas.width, h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const targetLandmarks = computeTargetLandmarks();
+
+      if (compareMode === 'side') {
+        // 左右分屏：左半原图，右半变形效果
+        const midX = w / 2;
+        // 先绘制原图左半
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, midX, h);
+        ctx.clip();
+        ctx.drawImage(originalImage, 0, 0);
+        ctx.restore();
+        // 绘制变形图右半
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(midX, 0, w - midX, h);
+        ctx.clip();
+        drawMorphedFace(ctx, originalImage, originalLandmarks, targetLandmarks);
+        ctx.restore();
+        // 画分割线
+        ctx.beginPath();
+        ctx.moveTo(midX, 0);
+        ctx.lineTo(midX, h);
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = '#000';
+        ctx.font = '14px sans-serif';
+        ctx.fillText('原图', 10, 30);
+        ctx.fillText('效果', midX + 10, 30);
+      } else {
+        // overlay模式：默认显示变形效果，按压显示原图
+        if (showOriginal) {
+          ctx.drawImage(originalImage, 0, 0);
+        } else {
+          drawMorphedFace(ctx, originalImage, originalLandmarks, targetLandmarks);
+        }
+      }
+    }
+
+    function drawMorphedFace(ctx, image, fromPoints, toPoints) {
+      // 构建三角剖分（只对脸部轮廓内的点做，但简单点就用所有68点）
+      const pointsForTri = fromPoints.map(p => [p.x, p.y]);
+      const delaunay = Delaunator.from(pointsForTri);
+      const triangles = delaunay.triangles; // 每三个一组
+
+      // 对于每个三角形进行仿射变换
+      for (let i = 0; i < triangles.length; i += 3) {
+        const i0 = triangles[i];
+        const i1 = triangles[i + 1];
+        const i2 = triangles[i + 2];
+
+        const srcTri = [
+          fromPoints[i0].x, fromPoints[i0].y,
+          fromPoints[i1].x, fromPoints[i1].y,
+          fromPoints[i2].x, fromPoints[i2].y
+        ];
+        const dstTri = [
+          toPoints[i0].x, toPoints[i0].y,
+          toPoints[i1].x, toPoints[i1].y,
+          toPoints[i2].x, toPoints[i2].y
+        ];
+
+        warpTriangle(ctx, image, srcTri, dstTri);
+      }
+    }
+
+    // 仿射变换三角形
+    function warpTriangle(ctx, img, src, dst) {
+      const [sx0, sy0, sx1, sy1, sx2, sy2] = src;
+      const [dx0, dy0, dx1, dy1, dx2, dy2] = dst;
+
+      // 设置裁剪区域为目标三角形
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(dx0, dy0);
+      ctx.lineTo(dx1, dy1);
+      ctx.lineTo(dx2, dy2);
+      ctx.closePath();
+      ctx.clip();
+
+      // 计算仿射变换矩阵
+      const mat = getAffineTransform(src, dst);
+      ctx.setTransform(mat[0], mat[1], mat[2], mat[3], mat[4], mat[5]);
+      ctx.drawImage(img, 0, 0);
+      ctx.restore();
+    }
+
+    function getAffineTransform(src, dst) {
+      // 解6参数仿射变换
+      const [x0, y0, x1, y1, x2, y2] = src;
+      const [u0, v0, u1, v1, u2, v2] = dst;
+      const a = (u1 - u0) * (y2 - y0) - (u2 - u0) * (y1 - y0);
+      const b = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+      const c = (v1 - v0) * (y2 - y0) - (v2 - v0) * (y1 - y0);
+      const d = (x1 - x0) * (v2 - v0) - (x2 - x0) * (v1 - v0);
+      const e = u0 - (a * x0 + c * y0) / (b || 1);
+      const f = v0 - (b * x0 + d * y0) / (b || 1); // 简化，实际需要正确计算
+      // 更稳健的方法
+      const denom = (x0 - x1) * (y0 - y2) - (x0 - x2) * (y0 - y1);
+      if (Math.abs(denom) < 1e-5) return [1,0,0,1,0,0];
+      const a1 = ((u0 - u1) * (y0 - y2) - (u0 - u2) * (y0 - y1)) / denom;
+      const c1 = ((u0 - u1) * (x0 - x2) - (u0 - u2) * (x0 - x1)) / -denom;
+      const e1 = u0 - a1 * x0 - c1 * y0;
+      const b1 = ((v0 - v1) * (y0 - y2) - (v0 - v2) * (y0 - y1)) / denom;
+      const d1 = ((v0 - v1) * (x0 - x2) - (v0 - v2) * (x0 - x1)) / -denom;
+      const f1 = v0 - b1 * x0 - d1 * y0;
+      return [a1, b1, c1, d1, e1, f1];
+    }
+
+    // ==================== 预设与导出 ====================
+    function applyPreset(preset) {
+      if (preset === 'reset') {
+        Object.keys(paramDefs).forEach(key => { currentParams[key] = paramDefs[key].default; });
+      } else if (preset === 'natural_nose') {
+        Object.keys(paramDefs).forEach(key => { currentParams[key] = paramDefs[key].default; });
+        currentParams.noseHeight = 5;
+        currentParams.noseTip = 3;
+        currentParams.noseWing = 4;
+      } else if (preset === 'double_eyelid') {
+        Object.keys(paramDefs).forEach(key => { currentParams[key] = paramDefs[key].default; });
+        currentParams.doubleEyelid = 6;
+        currentParams.canthus = 3;
+        currentParams.eyeBag = 4;
+      } else if (preset === 'v_face') {
+        Object.keys(paramDefs).forEach(key => { currentParams[key] = paramDefs[key].default; });
+        currentParams.slimFace = 7;
+        currentParams.chin = 4;
+      }
+      // 更新滑块UI
+      Object.keys(currentParams).forEach(key => {
+        const el = sliderElements[key];
+        if (el) {
+          el.slider.value = currentParams[key];
+          el.valueSpan.innerText = currentParams[key].toFixed(1);
+        }
+      });
+      redraw();
+    }
+
+    function exportImage() {
+      if (!originalImage) return;
+      const canvas = document.getElementById('faceCanvas');
+      // 临时画一个导出用的canvas，包含原图和效果图并排
+      const exportCanvas = document.createElement('canvas');
+      const ctx = exportCanvas.getContext('2d');
+      const gap = 20;
+      exportCanvas.width = canvas.width * 2 + gap;
+      exportCanvas.height = canvas.height;
+      ctx.fillStyle = '#1a1a1a';
+      ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+      // 原图
+      ctx.drawImage(originalImage, 0, 0, canvas.width, canvas.height);
+      // 效果图（当前的变形结果）
+      const targetLandmarks = computeTargetLandmarks();
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = canvas.width;
+      tempCanvas.height = canvas.height;
+      const tempCtx = tempCanvas.getContext('2d');
+      drawMorphedFace(tempCtx, originalImage, originalLandmarks, targetLandmarks);
+      ctx.drawImage(tempCanvas, canvas.width + gap, 0);
+      // 加水印
+      ctx.font = '20px "PingFang SC"';
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.fillText('XX医美 效果模拟', 20, canvas.height - 20);
+      ctx.fillText('XX医美 效果模拟', canvas.width + gap + 20, canvas.height - 20);
+
+      // 下载
+      const link = document.createElement('a');
+      link.download = 'morph_compare.png';
+      link.href = exportCanvas.toDataURL('image/png');
+      link.click();
+    }
+
+    // ==================== 启动 ====================
+    init();
+  </script>
+</body>
+</html>
